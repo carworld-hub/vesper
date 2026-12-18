@@ -1,0 +1,6 @@
+{
+  "name": "Vesper",
+  "description": "Private, invitation-based video conversation studio built for focused two-person meetings with granular access controls.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

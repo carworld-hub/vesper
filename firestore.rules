@@ -1,0 +1,167 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPresence(data) {
+      return data.keys().hasAll(['sessionId', 'ownerUid', 'state', 'lastHeartbeatAt']) &&
+        data.keys().hasOnly(['sessionId', 'ownerUid', 'state', 'activeRoomId', 'lastHeartbeatAt']) &&
+        isValidId(data.sessionId) &&
+        data.ownerUid is string &&
+        data.ownerUid == request.auth.uid &&
+        data.state in ['available', 'waiting', 'connected', 'disconnected'] &&
+        (!('activeRoomId' in data) || (data.activeRoomId is string && data.activeRoomId.size() <= 128)) &&
+        data.lastHeartbeatAt == request.time;
+    }
+
+    function isValidPrivateRoom(data) {
+      return data.keys().hasAll(['roomId', 'hostUid', 'inviteTokenHash', 'locked', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['roomId', 'hostUid', 'guestUid', 'inviteTokenHash', 'locked', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.roomId) &&
+        data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128 &&
+        (!('guestUid' in data) || data.guestUid == null || (data.guestUid is string && data.guestUid.size() >= 1 && data.guestUid.size() <= 128 && data.guestUid != data.hostUid)) &&
+        data.inviteTokenHash is string && data.inviteTokenHash.size() == 64 && data.inviteTokenHash.matches('^[a-f0-9]{64}$') &&
+        data.locked is bool &&
+        data.status in ['waiting', 'active', 'ended'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isRoomParticipant(roomId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/rooms/$(roomId)) && (
+          get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid ||
+          get(/databases/$(database)/documents/rooms/$(roomId)).data.guestUid == request.auth.uid
+        );
+    }
+
+    function isValidRoomMessage(data) {
+      return data.keys().hasAll(['senderUid', 'body', 'createdAt']) &&
+        data.keys().hasOnly(['senderUid', 'body', 'createdAt']) &&
+        data.senderUid is string &&
+        data.senderUid == request.auth.uid &&
+        data.body is string &&
+        data.body.size() >= 1 &&
+        data.body.size() <= 1000 &&
+        data.createdAt == request.time;
+    }
+
+    function isValidModerationReport(data) {
+      return data.keys().hasAll(['reporterUid', 'roomId', 'reason', 'createdAt']) &&
+        data.keys().hasOnly(['reporterUid', 'roomId', 'reason', 'details', 'createdAt']) &&
+        data.reporterUid is string &&
+        data.reporterUid == request.auth.uid &&
+        isValidId(data.roomId) &&
+        data.reason is string &&
+        data.reason.size() >= 3 &&
+        data.reason.size() <= 120 &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 500)) &&
+        data.createdAt == request.time;
+    }
+
+    function isValidBlockedUser(data, userId, blockedId) {
+      return data.keys().hasAll(['blockerUid', 'blockedUid', 'createdAt']) &&
+        data.keys().hasOnly(['blockerUid', 'blockedUid', 'createdAt']) &&
+        data.blockerUid == userId &&
+        data.blockedUid == blockedId &&
+        data.createdAt == request.time;
+    }
+
+    match /presence/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && existing().ownerUid == request.auth.uid;
+      allow list: if false;
+      allow create: if isVerifiedUser() && isValidId(sessionId) && isValidPresence(incoming()) && incoming().sessionId == sessionId;
+      allow update: if isVerifiedUser() && isValidId(sessionId) && isValidPresence(incoming()) &&
+        existing().ownerUid == request.auth.uid &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().sessionId == existing().sessionId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['state', 'activeRoomId', 'lastHeartbeatAt']);
+      allow delete: if isSignedIn() && isValidId(sessionId) && existing().ownerUid == request.auth.uid;
+    }
+
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId) && (
+        existing().hostUid == request.auth.uid ||
+        existing().guestUid == request.auth.uid
+      );
+      allow list: if false;
+      allow create: if isVerifiedUser() && isValidId(roomId) && isValidPrivateRoom(incoming()) &&
+        incoming().roomId == roomId &&
+        incoming().hostUid == request.auth.uid &&
+        (!('guestUid' in incoming()) || incoming().guestUid == null) &&
+        incoming().locked == false &&
+        incoming().status == 'waiting' &&
+        incoming().createdAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(roomId) && isValidPrivateRoom(incoming()) &&
+        existing().status != 'ended' &&
+        incoming().roomId == existing().roomId &&
+        incoming().hostUid == existing().hostUid &&
+        incoming().createdAt == existing().createdAt && (
+          // Host controls: lock/unlock, rotate invite, eject guest, or end room
+          (existing().hostUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'inviteTokenHash', 'guestUid', 'status', 'updatedAt'])) ||
+          // Guest join: only when room is unlocked, waiting, and unassigned
+          (existing().locked == false &&
+            existing().status == 'waiting' &&
+            (!('guestUid' in existing()) || existing().guestUid == null) &&
+            incoming().guestUid == request.auth.uid &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['guestUid', 'status', 'updatedAt'])) ||
+          // Guest leave: existing guest can step out and return room to waiting
+          (existing().guestUid == request.auth.uid &&
+            incoming().guestUid == null &&
+            incoming().status == 'waiting' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['guestUid', 'status', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isRoomParticipant(roomId);
+        allow create: if isVerifiedUser() && isValidId(messageId) && isRoomParticipant(roomId) && isValidRoomMessage(incoming()) &&
+          get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'active';
+        allow update, delete: if false;
+      }
+    }
+
+    match /moderationReports/{reportId} {
+      allow read: if false;
+      allow create: if isVerifiedUser() && isValidId(reportId) && isValidModerationReport(incoming()) &&
+        isRoomParticipant(incoming().roomId);
+      allow update, delete: if false;
+    }
+
+    match /users/{userId}/blocks/{blockedId} {
+      allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow create: if isVerifiedUser() && isValidId(userId) && isValidId(blockedId) &&
+        request.auth.uid == userId &&
+        blockedId != userId &&
+        isValidBlockedUser(incoming(), userId, blockedId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(userId) && isValidId(blockedId) && request.auth.uid == userId;
+    }
+  }
+}
